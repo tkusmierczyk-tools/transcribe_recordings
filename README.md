@@ -31,6 +31,20 @@ If a part of the recording can't be transcribed, the rest is still saved, the ga
 
 See `--help` for all options.
 
+### Whisper on a remote GPU
+
+`remote_whisper.sh` runs the Whisper backend on another machine over ssh, for example one
+with an NVIDIA GPU, and brings the results back. It takes the same options:
+
+```sh
+./remote_whisper.sh --host gpu-box meeting.flac --lang pl     # or: export REMOTE_HOST=gpu-box
+```
+
+It uploads the audio (shrunk to 16 kHz mono first), sets up `.venv` there only when it's
+missing or the requirements changed, shows the run's progress live, saves `meeting.txt`,
+`meeting.words.json` and `meeting.log` locally, and deletes the audio from the remote
+machine. See `./remote_whisper.sh --help`.
+
 ## How it works
 
 1. ffmpeg converts the audio to 16 kHz mono FLAC (for Whisper it also evens out loudness).

@@ -22,7 +22,18 @@ if ((${#missing[@]})); then
     exit 1
 fi
 
-[ -d "$VENV" ] || "$PYTHON" -m venv "$VENV"
+# a failed `python -m venv` (e.g. python3-venv not installed yet) leaves a .venv
+# without pip, which would otherwise be reused forever: rebuild it
+if [ -f "$VENV/pyvenv.cfg" ] && ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+    echo "$VENV is broken (no pip): recreating it" >&2
+    rm -rf "$VENV"
+fi
+if [ ! -d "$VENV" ] && ! "$PYTHON" -m venv "$VENV"; then
+    rm -rf "$VENV"
+    echo "error: could not create $VENV with $PYTHON -- on Debian/Ubuntu install the" \
+         "venv package: sudo apt install python3-venv" >&2
+    exit 1
+fi
 "$VENV/bin/python" -m pip install --quiet --upgrade pip
 "$VENV/bin/python" -m pip install -r requirements.txt
 

@@ -361,10 +361,27 @@ def transcribe_gemini(src, args, vocab, workdir):
 # ---------------------------------------------------------------- whisper
 
 def transcribe_whisper(src, args, vocab):
+    """Run whisper on the GPU if there is one; if not, or if it fails (e.g. out of
+    memory because another program holds it), run on the CPU instead."""
+    import ctranslate2
     from faster_whisper import WhisperModel
     log(f"loading whisper model {args.whisper_model} (downloaded on first use)")
-    model = WhisperModel(args.whisper_model, device="auto", compute_type="default")
-    log(f"  model loaded, running on {model.model.device}")
+    if ctranslate2.get_cuda_device_count() > 0:
+        try:
+            model = WhisperModel(args.whisper_model, device="cuda", compute_type="default")
+            log("  model loaded, running on the GPU")
+            return run_whisper(model, src, args, vocab)
+        except RuntimeError as e:          # e.g. "CUDA failed with error out of memory"
+            log(f"  the GPU failed ({e}); starting again on the CPU, which is much slower")
+    else:
+        log("  no usable NVIDIA GPU: running on the CPU, which is much slower")
+    # int8 is the usual CPU setting for faster-whisper: several times faster than float32
+    model = WhisperModel(args.whisper_model, device="cpu", compute_type="int8")
+    log("  model loaded, running on the CPU (int8)")
+    return run_whisper(model, src, args, vocab)
+
+
+def run_whisper(model, src, args, vocab):
     if not args.lang:
         log("detecting the language")
     segments, info = model.transcribe(

@@ -51,7 +51,9 @@ machine. See `./remote_whisper.sh --help`.
 2. **Gemini** accepts 30 min per request with speakers/timestamps, 60 min without. Longer
    recordings are cut at pauses into parts of up to 28 min (55 min without either),
    planned one at a time. Each part after the first starts 2–10 min early, long enough to
-   hear everyone who spoke recently again.
+   hear everyone who spoke recently again. If a request fails with a dropped connection or
+   a server error (long requests sometimes do), the part is planned again at half the length
+   (down to 7 min), and later parts stay that short; speakers are matched as usual.
 3. Each part is uploaded, transcribed, and deleted from Gemini. Gemini returns every word
    with a time and a speaker label, which only holds within that one request.
 4. Speakers are matched across parts on the overlap: each word both parts heard at the same

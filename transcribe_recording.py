@@ -43,6 +43,7 @@ MIN_OVERLAP = 120           # seconds each part repeats from the previous one, t
 MAX_OVERLAP = 600           # extended up to this so each recent speaker is heard again
 WORDS_TO_HEAR = 10          # words of each recent speaker the overlap should contain
 MIN_SHARED_WORDS = 3        # words a speaker must say in the overlap to be matched
+MIN_PART = 5 * 60           # parts are halved after a failed request, down to this length
 
 
 # ---------------------------------------------------------------- utilities
@@ -288,15 +289,18 @@ def transcribe_gemini(src, args, vocab, workdir):
         log(f"  found {len(silences)} pauses to cut at")
     else:
         log("the recording fits in one request")
+        silences = None                  # found only if the parts have to get shorter
 
     texts, words, failures = [], [], []
     prev, issued = [], {}                # previous part's words; speakers so far -> doubts
-    start, parts = 0.0, 0
+    start, parts, span, retry = 0.0, 0, limit, False   # span: longest part, halved on failures
     while start < total:                 # each part is planned once the previous one is done
         # later parts start early, repeating the previous part's end to match speakers
-        audio_start = overlap_start(prev, start) if (match and start) else start
-        end = next_cut(total, audio_start + limit, silences)
-        parts += 1
+        # (at most half a part back, so that a short part still covers new audio)
+        audio_start = max(overlap_start(prev, start), start - span / 2) if (match and start) else start
+        end = next_cut(total, audio_start + span, silences)
+        parts += not retry
+        retry = False
         log(f"part {parts}: {hms(start)}-{hms(end)}" + (
             f" (from {hms(audio_start)} to match speakers)" if audio_start < start else ""))
         part = src
@@ -307,6 +311,17 @@ def transcribe_gemini(src, args, vocab, workdir):
         try:
             it = gemini_request(client, part, tcfg)
         except Exception as e:           # keep the other parts, mark this one
+            code = getattr(e, "status_code", None)
+            # a dropped connection or a server error: long requests have been failing
+            # this way, so plan this part again, shorter, matching speakers as usual
+            if (code is None or code >= 500) and span / 2 >= MIN_PART:
+                span /= 2
+                log(f"  failed: {e}")
+                log(f"  trying again with parts of at most {span / 60:.0f} min")
+                if silences is None:
+                    silences = silence_midpoints(src)
+                retry = True
+                continue
             log(f"  failed: {e}")
             failures.append(e)
             texts.append(f"[{hms(start)}-{hms(end)} {MISSING}: {e}]")

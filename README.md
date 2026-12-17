@@ -51,9 +51,12 @@ machine. See `./remote_whisper.sh --help`.
 2. **Gemini** accepts 30 min per request with speakers/timestamps, 60 min without. Longer
    recordings are cut at pauses into parts of up to 28 min (55 min without either),
    planned one at a time. Each part after the first starts 2–10 min early, long enough to
-   hear everyone who spoke recently again. If a request fails with a dropped connection or
-   a server error (long requests sometimes do), the part is planned again at half the length
-   (down to 7 min), and later parts stay that short; speakers are matched as usual.
+   hear everyone who spoke recently again. If a request fails with a dropped connection, a
+   server error or no answer within 15 min (long requests sometimes do), the part is
+   planned again at half the length (down to 7 min), and later parts stay that short;
+   speakers are matched as usual. If Gemini can't be reached at all (no network), the same
+   part is sent again after 30 s, 1, 2, 4 and 8 min; after that the run stops and marks the
+   rest of the recording NOT TRANSCRIBED.
 3. Each part is uploaded, transcribed, and deleted from Gemini. Gemini returns every word
    with a time and a speaker label, which only holds within that one request.
 4. Speakers are matched across parts on the overlap: each word both parts heard at the same
@@ -78,7 +81,9 @@ recordings it skipped over half the speech), and gives no speaker labels.
   `--vocab` (custom terms), `-o`, `--whisper-model`.
 - Failures don't lose work: rate limits and server errors are retried (waits of 10–80 s); a
   part that still fails or comes back cut short is marked `NOT TRANSCRIBED`, the rest is
-  saved, and the exit status is 1. If every part fails, nothing is written.
+  saved, and the exit status is 1. If every part fails, nothing is written. If Gemini asks
+  to wait over 5 min (e.g. the daily request limit is used up), the run stops at once and
+  prints Gemini's message, which says when to try again.
 - If a part's per-word data covers under 90% of its text, that part falls back to plain text.
 - Plain-text mode splits Gemini's glued-together sentences onto separate lines.
 
@@ -94,7 +99,8 @@ recordings it skipped over half the speech), and gives no speaker labels.
 - **Gemini:** `--smart` and `--vocab` can't be combined with speakers or timestamps. The API
   occasionally returns wrong word times. Cost is about $0.005 per audio minute on the paid
   tier, plus 5–30% for the overlaps; on the free tier (billing off on the key's project)
-  Google may use the audio to improve its products.
+  Google may use the audio to improve its products, and allows only 25 requests a day (one
+  per part; parts shortened after failures use more).
 - **Whisper:** no speaker labels. Transcribing all the audio is slow on a CPU (about 3× slower
   than with speech detection on, in a test meeting), and `large-v3` downloads ~3 GB on first
   use; an NVIDIA GPU helps a lot.

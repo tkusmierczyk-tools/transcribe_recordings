@@ -44,6 +44,9 @@ MAX_OVERLAP = 600           # extended up to this so each recent speaker is hear
 WORDS_TO_HEAR = 10          # words of each recent speaker the overlap should contain
 MIN_SHARED_WORDS = 3        # words a speaker must say in the overlap to be matched
 MIN_PART = 5 * 60           # parts are halved after a failed request, down to this length
+REQUEST_TIMEOUT = 15 * 60   # longest wait for one answer (they usually come within minutes)
+NETWORK_WAITS = (30, 60, 120, 240, 480)   # seconds between attempts while Gemini can't be reached
+MAX_RATE_WAIT = 5 * 60      # a longer wait asked for by Gemini (e.g. daily limit used up) stops the run
 
 
 # ---------------------------------------------------------------- utilities
@@ -234,6 +237,17 @@ def word_annotations(interaction):
                     yield a
 
 
+def no_connection(e):
+    """True if e means Gemini could not be reached at all (no network, failed name
+    lookup), as opposed to Gemini failing or dropping a request it had received."""
+    import httpx
+    while e is not None:
+        if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
 def gemini_request(client, path, tcfg, retries=5):
     log(f"  uploading {mb(path)} to Gemini")
     f = client.files.upload(file=str(path), config={"mime_type": "audio/flac"})
@@ -251,6 +265,7 @@ def gemini_request(client, path, tcfg, retries=5):
                     model=GEMINI_MODEL,
                     input=[{"type": "audio", "uri": f.uri, "mime_type": f.mime_type}],
                     generation_config={"transcription_config": tcfg},
+                    timeout=REQUEST_TIMEOUT,
                 )
             # interactions raise their own error classes (with .status_code),
             # not google.genai.errors.APIError (with .code)
@@ -259,6 +274,12 @@ def gemini_request(client, path, tcfg, retries=5):
                 if code not in RETRYABLE or attempt == retries - 1:
                     raise
                 wait = 10 * 2 ** attempt
+                if code == 429:          # too many requests: wait as long as Gemini asks
+                    r = getattr(e, "response", None)
+                    asked = r.headers.get("retry-after", "") if r is not None else ""
+                    wait = int(asked) if asked.isdigit() else wait
+                    if wait > MAX_RATE_WAIT:
+                        raise
                 log(f"  API error {code}, retry in {wait}s")
                 time.sleep(wait)
                 continue
@@ -266,12 +287,18 @@ def gemini_request(client, path, tcfg, retries=5):
             return it
     finally:
         log("  deleting the uploaded audio from Gemini")
-        client.files.delete(name=f.name)
+        try:
+            client.files.delete(name=f.name)
+        except Exception as e:           # don't hide the request's own error
+            log(f"  could not delete it ({e}); Gemini deletes uploads after 48 hours")
 
 
 def transcribe_gemini(src, args, vocab, workdir):
     from google import genai
-    client = genai.Client()                       # reads GEMINI_API_KEY
+    # reads GEMINI_API_KEY. The client's own retries leave out 429 (too many requests):
+    # it would sleep as long as Gemini asks, silently, e.g. ~a day once the daily limit is used up
+    client = genai.Client(http_options={"retry_options": {
+        "http_status_codes": sorted(RETRYABLE - {429})}})
     tcfg = transcription_config(args, vocab)
     limit = LIMIT_ANNOTATED if (args.diarize or args.timestamps) else LIMIT_PLAIN
 
@@ -294,6 +321,7 @@ def transcribe_gemini(src, args, vocab, workdir):
     texts, words, failures = [], [], []
     prev, issued = [], {}                # previous part's words; speakers so far -> doubts
     start, parts, span, retry = 0.0, 0, limit, False   # span: longest part, halved on failures
+    waits = list(NETWORK_WAITS)          # left for the current part, while offline
     while start < total:                 # each part is planned once the previous one is done
         # later parts start early, repeating the previous part's end to match speakers
         # (at most half a part back, so that a short part still covers new audio)
@@ -312,6 +340,28 @@ def transcribe_gemini(src, args, vocab, workdir):
             it = gemini_request(client, part, tcfg)
         except Exception as e:           # keep the other parts, mark this one
             code = getattr(e, "status_code", None)
+            # no network: wait and send the same part again; shorter parts wouldn't help
+            if no_connection(e):
+                log(f"  failed: {e}")
+                if waits:
+                    wait = waits.pop(0)
+                    log(f"  Gemini can't be reached (no network?); trying again in {wait}s")
+                    time.sleep(wait)
+                    retry = True
+                    continue
+                log(f"  stopping: Gemini could not be reached for "
+                    f"{sum(NETWORK_WAITS) // 60} min")
+                failures.append(e)
+                texts.append(f"[{hms(start)}-{hms(total)} {MISSING}: no connection to Gemini]")
+                break
+            # request limit reached (e.g. per day on the free tier): later parts would fail too
+            if code == 429:
+                log(f"  failed: {e}")
+                log("  stopping: Gemini's request limit is used up (see the message above)")
+                failures.append(e)
+                texts.append(f"[{hms(start)}-{hms(total)} {MISSING}: Gemini's request limit "
+                             "is used up]")
+                break
             # a dropped connection or a server error: long requests have been failing
             # this way, so plan this part again, shorter, matching speakers as usual
             if (code is None or code >= 500) and span / 2 >= MIN_PART:
@@ -327,6 +377,7 @@ def transcribe_gemini(src, args, vocab, workdir):
             texts.append(f"[{hms(start)}-{hms(end)} {MISSING}: {e}]")
             prev, start = [], end
             continue
+        waits = list(NETWORK_WAITS)
         cw = []
         for a in word_annotations(it):
             s = offset_s(getattr(a, "start_offset", None))

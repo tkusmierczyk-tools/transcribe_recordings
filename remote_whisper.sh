@@ -6,12 +6,15 @@
 #   REMOTE_HOST=gpu-box ./remote_whisper.sh meeting.flac --lang pl -o notes/meeting
 #
 # What it does:
-#   1. shrinks the audio to 16 kHz mono FLAC here (what the script uses anyway),
-#   2. copies the code there and sets up .venv with setup_env.sh, but only if it is
+#   1. copies the code there and sets up .venv with setup_env.sh, but only if it is
 #      missing or setup_env.sh / requirements*.txt changed since the last setup,
-#   3. uploads the audio and runs the transcription there, showing its progress live,
+#   2. shrinks the audio to 16 kHz mono FLAC here (what the script uses anyway) and
+#      uploads it, unless an earlier failed run already left it there,
+#   3. runs the transcription there (GPU if usable, else CPU), showing its progress,
 #   4. brings back meeting.txt, meeting.words.json and meeting.log (the run's log),
-#   5. deletes the uploaded audio and the results from the remote machine.
+#   5. deletes the results from the remote machine, and the uploaded audio too if the
+#      run succeeded. After a failure the audio stays in DIR/uploads, so a rerun on the
+#      same recording skips the upload; leftovers older than 30 days are deleted.
 #
 # Wrapper options (all other arguments go to transcribe_recording.py):
 #   --host HOST          ssh destination: user@host or an alias from ~/.ssh/config
@@ -67,12 +70,14 @@ done
 [ -n "$input" ] || die "no input file (see --help)"
 [ -f "$input" ] || die "input file not found: $input"
 [ -z "$vocab" ] || [ -f "$vocab" ] || die "vocabulary file not found: $vocab"
-for tool in ssh scp ffmpeg; do
+for tool in ssh scp ffmpeg sha256sum; do
     command -v "$tool" >/dev/null || die "$tool is not installed here"
 done
 out=${out:-${input%.*}}                   # local output stem, as the script would use
 job=$(date +%Y%m%d-%H%M%S)-$$
 jdir=$RDIR/jobs/$job
+# named by the recording's contents, so a rerun on the same recording finds it
+audio=$RDIR/uploads/$(sha256sum "$input" | cut -c1-16).flac
 
 # one ssh connection (and at most one password prompt) for all the steps
 ssh_opts=(-o ControlMaster=auto -o "ControlPath=${TMPDIR:-/tmp}/remote_whisper-%C"
@@ -93,9 +98,7 @@ cleanup() {                               # also runs on errors and Ctrl-C
 }
 trap cleanup EXIT
 
-say "shrinking $input to 16 kHz mono FLAC for the upload"
-ffmpeg -hide_banner -loglevel error -y -i "$input" -ac 1 -ar 16000 -c:a flac "$tmp/audio.flac"
-upload=("$tmp/audio.flac" "$tmp/run.sh")
+upload=("$tmp/run.sh")
 if [ -n "$vocab" ]; then
     cp "$vocab" "$tmp/vocab.txt"
     upload+=("$tmp/vocab.txt")
@@ -106,7 +109,7 @@ fi
 {
     echo 'set -eo pipefail'
     printf 'cd %q\n' "$RDIR"
-    printf 'RPY=%q JOB=%q\n' "$RPY" "$job"
+    printf 'RPY=%q JOB=%q AUDIO=%q\n' "$RPY" "$job" "${audio#"$RDIR"/}"
     printf 'ARGS=('; ((${#args[@]})) && printf '%q ' "${args[@]}"; echo ')'
     cat <<'EOF'
 say() { echo "[remote] $*" >&2; }
@@ -128,21 +131,29 @@ else
 fi
 cd "jobs/$JOB"
 status=0
-python ../../transcribe_recording.py audio.flac -o audio --backend whisper "${ARGS[@]}" \
+python ../../transcribe_recording.py "../../$AUDIO" -o audio --backend whisper "${ARGS[@]}" \
     2>&1 | tee audio.log >&2 || status=$?
-rm -f audio.flac vocab.txt         # leave only the results to fetch
 exit $status
 EOF
 } > "$tmp/run.sh"
 
 say "preparing $HOST:$jdir"
-rsh "mkdir -p $(printf %q "$jdir")"
+rsh "mkdir -p $(printf %q "$jdir") $(printf %q "$RDIR/uploads") &&
+     find $(printf %q "$RDIR/uploads") -type f -mtime +30 -delete"
 created=1
 say "copying the code"
 rcp -q "$HERE"/{transcribe_recording.py,setup_env.sh,requirements.txt,requirements-gpu.txt} \
     "$HOST:$RDIR/"
-say "uploading the audio ($(du -h "$tmp/audio.flac" | cut -f1))"
-rcp "${upload[@]}" "$HOST:$jdir/"
+if rsh "test -s $(printf %q "$audio")"; then
+    say "reusing the audio uploaded by an earlier run ($HOST:$audio)"
+else
+    say "shrinking $input to 16 kHz mono FLAC for the upload"
+    ffmpeg -hide_banner -loglevel error -y -i "$input" -ac 1 -ar 16000 -c:a flac "$tmp/audio.flac"
+    say "uploading the audio ($(du -h "$tmp/audio.flac" | cut -f1))"
+    rcp "$tmp/audio.flac" "$HOST:$audio.part"     # renamed only once it is complete
+    rsh "mv $(printf %q "$audio.part") $(printf %q "$audio")"
+fi
+rcp -q "${upload[@]}" "$HOST:$jdir/"
 say "running on $HOST"
 status=0
 rsh "bash $(printf %q "$jdir/run.sh")" || status=$?
@@ -158,5 +169,10 @@ for ext in txt words.json log; do
     fi
 done
 if ((${#fetched[@]})); then say "saved: ${fetched[*]}"; else say "no results came back"; fi
+if ((status == 0 && ${#fetched[@]})); then
+    ((KEEP)) || rsh "rm -f $(printf %q "$audio")" || say "could not delete $HOST:$audio"
+else
+    say "the uploaded audio stays at $HOST:$audio: a rerun on the same recording reuses it"
+fi
 ((status == 0)) || say "the remote run exited with status $status"
 exit "$status"

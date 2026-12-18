@@ -1,0 +1,3 @@
+ - do speaker detection for whisper
+ - do speaker correction for gemini
+ 
